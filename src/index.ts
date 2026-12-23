@@ -7,6 +7,8 @@ import { sendVkNotification } from './vk.js'
 import { sendMaxNotification, fetchMaxSenders } from './max.js'
 import { sendEmailNotification, sendTenantEmail } from './email.js'
 import { getClientIp, filterFlagsBySchema } from './shared.js'
+import { registerUploadRoute, loadUploadConfig, filterAttachmentsToUploadFolder } from './upload.js'
+import { getMaxAttachments } from './attachment-limit.js'
 import {
   DELIVERY_STATUS_FIELD,
   ensureRoutesSchemaOnce,
@@ -56,6 +58,9 @@ export default {
     }, 3000)
     timer.unref?.()
   }
+
+  // POST /forms/upload — приём файлов (выключен без FORMS_UPLOAD_ENABLED=true).
+  registerUploadRoute(router, { services, getSchema })
 
   /**
    * POST /forms/submit
@@ -107,6 +112,23 @@ export default {
       }
 
       const formData = validation.data!
+
+      // Вложения: лимит числа и (при включённой загрузке) только файлы из папки загрузок.
+      if (Array.isArray(formData.attachments) && formData.attachments.length > 0) {
+        const maxAttachments = getMaxAttachments()
+        if (formData.attachments.length > maxAttachments) {
+          console.warn(`[forms-handler] Вложений ${formData.attachments.length} > FORMS_MAX_ATTACHMENTS (${maxAttachments}), лишние отброшены`)
+          formData.attachments = formData.attachments.slice(0, maxAttachments)
+        }
+        const uploadConfig = loadUploadConfig()
+        if (uploadConfig.enabled) {
+          formData.attachments = await filterAttachmentsToUploadFolder(
+            formData.attachments,
+            { services, getSchema },
+            uploadConfig.folderName,
+          )
+        }
+      }
 
       // 3. Save to Directus
       const schema = await getSchema()

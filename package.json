@@ -1,6 +1,6 @@
 {
   "name": "directus-extension-forms-handler",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Form submissions endpoint with modular antispam protection",
   "type": "module",
   "directus:extension": {
@@ -16,13 +16,15 @@
     "test:run": "vitest run"
   },
   "devDependencies": {
-    "vitest": "^4.0.0",
     "@directus/extensions-sdk": "^17.1.4",
+    "@types/busboy": "^1.5.5",
     "@types/express": "^5.0.6",
     "@types/node": "^25.6.0",
-    "typescript": "^6.0.3"
+    "typescript": "^6.0.3",
+    "vitest": "^4.0.0"
   },
   "dependencies": {
+    "busboy": "^1.6.0",
     "ioredis": "^5.10.1",
     "nodemailer": "^8.0.7",
     "zod": "^4.4.3"

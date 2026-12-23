@@ -148,3 +148,49 @@ export const rateLimitModule: AntispamModule = {
  * Export for testing
  */
 export { rateLimitStore, MAX_STORE_ENTRIES }
+
+/**
+ * Счётчик запросов по произвольной области (scope) и ключу, например загрузка файлов:
+ * `consumeRateLimit('upload', ip, 20, 600000)`. Тот же механизм (Redis или память),
+ * но отдельный префикс ключа: счётчик заявок не затрагивается.
+ * Возвращает true, если запрос укладывается в лимит.
+ */
+export async function consumeRateLimit(
+  scope: string,
+  key: string,
+  maxRequests: number,
+  windowMs: number,
+): Promise<boolean> {
+  const fullKey = `${scope}:${key}`
+  const redis = getRedisClient()
+
+  if (redis) {
+    try {
+      const redisKey = `rate-limit:${fullKey}`
+      const current = await redis.incr(redisKey)
+      if (current === 1) {
+        await redis.expire(redisKey, Math.ceil(windowMs / 1000))
+      }
+      return current <= maxRequests
+    } catch (err) {
+      console.error('[forms-handler] Redis rate-limit failed, falling back to memory:', err)
+    }
+  }
+
+  ensureSweepTimer()
+  const now = Date.now()
+  const entry = rateLimitStore.get(fullKey)
+
+  if (!entry || entry.resetAt < now) {
+    if (rateLimitStore.size >= MAX_STORE_ENTRIES) {
+      sweepRateLimitStore(now)
+      enforceStoreCap()
+    }
+    rateLimitStore.set(fullKey, { count: 1, resetAt: now + windowMs })
+    return true
+  }
+
+  if (entry.count >= maxRequests) return false
+  entry.count++
+  return true
+}

@@ -46,6 +46,8 @@ export interface LeadEmailOptions {
   /** Строка о маршруте («заявка ушла арендатору …»). Только владельцу. */
   routeNote?: string | null
   attachments?: LeadEmailAttachment[]
+  /** Файлы, не вошедшие в письмо по лимиту размера: список с ссылкой (если есть). */
+  skippedAttachments?: Array<{ name: string, href?: string | null }>
   /** Заголовок, если у формы нет form_title (например, «Контактная форма»). */
   fallbackTitle?: string | null
   now?: Date
@@ -428,6 +430,19 @@ function button(href: string, label: string, bg: string, color = '#ffffff', bord
     + `</td></tr></table>`
 }
 
+function skippedBlock(items: Array<{ name: string, href?: string | null }>): string {
+  if (items.length === 0) return ''
+  let html = sectionTitle('Файлы, не вошедшие в письмо')
+  for (const item of items.slice(0, 30)) {
+    const href = safeHttpUrl(item.href)
+    const link = href
+      ? ` — <a href="${escapeEmailHtml(href)}" target="_blank" style="color:${C.accent};text-decoration:underline;">открыть в Directus</a>`
+      : ''
+    html += `<tr><td class="px" style="padding:3px 32px;font-family:${FONT};font-size:14px;line-height:20px;color:${C.text};">${escapeEmailHtml(oneLine(item.name, 120))}${link}</td></tr>`
+  }
+  return html
+}
+
 function attachmentsBlock(items: LeadEmailAttachment[]): string {
   if (items.length === 0) return ''
   const images = items.filter(item => item.cid)
@@ -509,6 +524,7 @@ export function buildLeadEmail(data: LeadEmailData, options: LeadEmailOptions): 
   }
 
   rows += attachmentsBlock(attachments)
+  rows += skippedBlock(options.skippedAttachments ?? [])
 
   rows += sectionTitle('Источник')
   rows += rowsTable(model.source, true)
@@ -552,14 +568,14 @@ export function buildLeadEmail(data: LeadEmailData, options: LeadEmailOptions): 
     + '</td></tr></table>'
     + '</body></html>'
 
-  return { subject, html, text: buildText(model, { isOwner, routeNote, cmsHref, attachments }) }
+  return { subject, html, text: buildText(model, { isOwner, routeNote, cmsHref, attachments, skipped: options.skippedAttachments ?? [] }) }
 }
 
 // ——— Текстовая версия ————————————————————————————————————————————————
 
 function buildText(
   model: LeadModel,
-  extra: { isOwner: boolean, routeNote: string, cmsHref: string | null, attachments: LeadEmailAttachment[] },
+  extra: { isOwner: boolean, routeNote: string, cmsHref: string | null, attachments: LeadEmailAttachment[], skipped: Array<{ name: string, href?: string | null }> },
 ): string {
   const lines: string[] = []
   lines.push(`Новая заявка с сайта: ${model.brand}${model.domain ? ` (${model.domain})` : ''}`)
@@ -576,6 +592,13 @@ function buildText(
     for (const item of extra.attachments) {
       const href = safeHttpUrl(item.url)
       lines.push(`- ${oneLine(item.name, 120)}${href ? ` — ${href}` : ' — во вложении к письму'}`)
+    }
+  }
+  if (extra.skipped.length > 0) {
+    lines.push('', 'Файлы, не вошедшие в письмо:')
+    for (const item of extra.skipped.slice(0, 30)) {
+      const href = safeHttpUrl(item.href)
+      lines.push(`- ${oneLine(item.name, 120)}${href ? ` — ${href}` : ''}`)
     }
   }
   lines.push('', 'Источник:')

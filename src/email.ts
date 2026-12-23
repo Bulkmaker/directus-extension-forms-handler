@@ -14,6 +14,7 @@ import {
   detectImageMime,
 } from './shared.js'
 import { buildLeadEmail, isStrictEmail, type LeadEmailAttachment } from './lead-email.js'
+import { adminFileUrl, getEmailAttachmentsMaxBytes, splitByBytes, type SkippedAttachment } from './attachment-limit.js'
 
 interface MailAttachment {
   filename: string
@@ -250,6 +251,23 @@ function buildAttachmentsSection(prepared: PreparedAttachment[]): string {
   return divider() + sectionHeading('Вложения') + rows
 }
 
+function buildSkippedAttachmentsSection(skipped: SkippedAttachment[]): string {
+  if (skipped.length === 0) return ''
+
+  let rows = ''
+  for (const item of skipped) {
+    const link = item.href
+      ? ` &mdash; <a href="${escapeHtmlAttr(item.href)}" style="color:${COLOR_PRIMARY};text-decoration:none;" target="_blank">Открыть в Directus</a>`
+      : ''
+    rows +=
+      `<tr><td style="padding:4px 24px;font-family:${FONT_STACK};font-size:14px;color:${COLOR_TEXT};line-height:1.5;">` +
+      `&#x1F4CE; ${escapeHtml(item.name)}${link}` +
+      `</td></tr>`
+  }
+
+  return divider() + sectionHeading('Файлы, не вошедшие в письмо') + rows
+}
+
 function buildCalculatorSection(data: FormData): string {
   const calc = parseCalculatorData(data)
   if (!calc) return ''
@@ -341,6 +359,7 @@ function buildEmailHtml(
   sourceUrl?: string,
   attachments: PreparedAttachment[] = [],
   cmsDomain?: string,
+  skipped: SkippedAttachment[] = [],
 ): string {
   const typeLabel = getFormTypeLabel(data)
   const calc = parseCalculatorData(data)
@@ -359,12 +378,14 @@ function buildEmailHtml(
     body += buildCalculatorSection(data)
     body += buildProjectSection(data, sourceUrl)
     body += buildAttachmentsSection(attachments)
+    body += buildSkippedAttachmentsSection(skipped)
   }
   else {
     // Regular form: message + custom fields + attachments + source
     body += buildMessageSection(data)
     body += buildCustomFieldsSection(data)
     body += buildAttachmentsSection(attachments)
+    body += buildSkippedAttachmentsSection(skipped)
     body += buildSourceSection(sourceUrl)
   }
 
@@ -404,15 +425,41 @@ function toLeadAttachments(prepared: PreparedAttachment[]): LeadEmailAttachment[
   return prepared.map(item => ({ name: item.attachment.name, url: item.attachment.url, cid: item.cid }))
 }
 
-async function prepareAttachments(data: FormData, submissionId: string, directusContext: DirectusContext): Promise<PreparedAttachment[]> {
+interface PreparedAttachments {
+  prepared: PreparedAttachment[]
+  /** Файлы, не вошедшие в письмо из-за EMAIL_ATTACHMENTS_MAX_BYTES. */
+  skipped: SkippedAttachment[]
+}
+
+/**
+ * Скачивает вложения и раскладывает их: в письмо (prepared) и ссылкой (skipped).
+ * Лимит EMAIL_ATTACHMENTS_MAX_BYTES считает все файлы, включая картинки.
+ * cmsUrl пустой (письмо арендатору) — в списке остаются только имена.
+ */
+async function prepareAttachments(
+  data: FormData,
+  submissionId: string,
+  directusContext: DirectusContext,
+  cmsUrl = '',
+): Promise<PreparedAttachments> {
   const resolved = await resolveAttachmentUrls(data.attachments, directusContext)
-  const prepared: PreparedAttachment[] = []
-  let imageCidCounter = 0
+  const downloaded: Array<{ att: ResolvedAttachment, buffer: Buffer, size: number }> = []
 
   for (const att of resolved) {
     const buffer = await downloadFile(att.url)
     if (!buffer) continue
+    downloaded.push({ att, buffer, size: buffer.length })
+  }
 
+  const { kept, skipped } = splitByBytes(downloaded, getEmailAttachmentsMaxBytes())
+  if (skipped.length > 0) {
+    console.warn(`[forms-handler] Вложения сверх EMAIL_ATTACHMENTS_MAX_BYTES не вложены в письмо (${skipped.length} шт.), submission ${submissionId}`)
+  }
+
+  const prepared: PreparedAttachment[] = []
+  let imageCidCounter = 0
+
+  for (const { att, buffer } of kept) {
     // Тип определяем по magic-bytes, а не по client-declared mimeType:
     // PDF с заявленным image/jpeg иначе встроился бы как cid:image в HTML.
     const realImageMime = detectImageMime(buffer)
@@ -429,7 +476,15 @@ async function prepareAttachments(data: FormData, submissionId: string, directus
       },
     })
   }
-  return prepared
+
+  return {
+    prepared,
+    skipped: skipped.map(item => ({
+      id: item.att.id,
+      name: item.att.name,
+      href: adminFileUrl(cmsUrl, item.att.id),
+    })),
+  }
 }
 
 export async function sendEmailNotification(
@@ -452,7 +507,7 @@ export async function sendEmailNotification(
   }
 
   try {
-    const prepared = await prepareAttachments(data, submissionId, directusContext)
+    const { prepared, skipped } = await prepareAttachments(data, submissionId, directusContext, getCmsUrl(settings.cmsDomain))
 
     let subject = buildEmailSubject(data)
     let html: string
@@ -467,6 +522,7 @@ export async function sendEmailNotification(
         cmsItemUrl: cmsUrl ? `${cmsUrl}/admin/content/${collection}/${submissionId}` : null,
         routeNote: options.routeNote,
         attachments: toLeadAttachments(prepared),
+        skippedAttachments: skipped,
         fallbackTitle: getFormTypeLabel(data),
       })
       subject = built.subject
@@ -474,7 +530,7 @@ export async function sendEmailNotification(
       text = built.text
     }
     else {
-      html = buildEmailHtml(data, submissionId, sourceUrl, prepared, settings.cmsDomain)
+      html = buildEmailHtml(data, submissionId, sourceUrl, prepared, settings.cmsDomain, skipped)
     }
     const mailAttachments = prepared.map(item => item.mail)
 
@@ -502,9 +558,6 @@ export async function sendEmailNotification(
     }
     else {
       // Legacy path: send via Directus MailService (env-based SMTP)
-      if (mailAttachments.length > 0) {
-        console.warn('[forms-handler] Legacy MailService path may not forward attachments. Configure email_settings in Directus for reliable inline attachments.')
-      }
       const schema = await directusContext.getSchema()
       const { MailService } = directusContext.services
       const mailService = new MailService({ schema })
@@ -547,12 +600,13 @@ export async function sendTenantEmail(
   if (!directusContext) return { ok: false, error: 'нет контекста Directus' }
 
   try {
-    const prepared = await prepareAttachments(data, submissionId, directusContext)
+    const { prepared, skipped } = await prepareAttachments(data, submissionId, directusContext)
     const built = buildLeadEmail(data, {
       audience: 'tenant',
       submissionId,
       sourceUrl,
       attachments: toLeadAttachments(prepared),
+      skippedAttachments: skipped,
       fallbackTitle: getFormTypeLabel(data),
     })
     const replyTo = isStrictEmail(data.email) ? data.email : undefined
